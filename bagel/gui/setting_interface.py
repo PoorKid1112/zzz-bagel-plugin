@@ -10,6 +10,9 @@ from one_dragon_qt.services.app_setting.app_setting_provider import GroupIdMixin
 from one_dragon_qt.utils.config_utils import get_prop_adapter
 from one_dragon_qt.widgets.base_interface import BaseInterface
 from one_dragon_qt.widgets.fast_scroll_area import FastScrollArea
+from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
+    ExpandSettingCardGroup,
+)
 from one_dragon_qt.widgets.setting_card.setting_card_base import SettingCardBase
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeyEvent, QMouseEvent, QResizeEvent
@@ -57,6 +60,7 @@ from ..defs import (
     CLEAN_QUALITIES,
     CLEAN_TYPE_NOTES,
     CLEAN_TYPES,
+    CRAFT_DISK_INTERVAL_MAX,
     DEFAULT_CLEAN_STEPS,
     DEFAULT_LOW_PRIORITY_ITEMS,
     DIFFICULTY_HARD,
@@ -257,7 +261,8 @@ _PICKUP_KEYS: tuple[str, ...] = (
     'skip_low_yield',
     'auction_card_priority',
 )
-_SALE_KEYS: tuple[str, ...] = ('sell_interval', 'clean_mode')
+_SALE_ADVANCED_KEYS: tuple[str, ...] = ('craft_disk_interval',)
+_SALE_KEYS: tuple[str, ...] = ('sell_interval', 'clean_mode', *_SALE_ADVANCED_KEYS)
 _STOP_KEYS: tuple[str, ...] = ('max_consecutive_failures',)
 """高级设置里各分组对照 ``STRATEGY_DEFAULTS`` 判断「已修改」的配置键。"""
 _ADVANCED_KEYS: tuple[str, ...] = (*_PICKUP_KEYS, *_SALE_KEYS, *_STOP_KEYS)
@@ -272,6 +277,7 @@ _KEY_NAMES: dict[str, str] = {
     'skip_low_yield': '低出货跳过',
     'sell_interval': '出售间隔',
     'clean_mode': '出售范围',
+    'craft_disk_interval': '自动合成高速迷宫存盘',
     'max_consecutive_failures': '连续失败上限',
 }
 """恢复默认确认框里各配置键的显示名。"""
@@ -1160,10 +1166,41 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             FluentIcon.TAG, '出售范围', '', parent,
             [self.clean_mode], [self.default_scope, self.custom_scope],
         )
-        self.sale_disabled_card: SettingCardBase = _row_card(
-            FluentIcon.TAG, '自动出售已关闭', '在主设置页「运行」中开启后可配置出售间隔与范围', parent, [],
+        self.sale_advanced_group: ExpandSettingCardGroup = ExpandSettingCardGroup(
+            FluentIcon.SETTING, '高级设置', content=' ', parent=parent,
         )
-        return [self.sell_interval_card, self.sale_scope_card, self.sale_disabled_card]
+        self.sale_advanced_group.addHeaderWidget(
+            self._make_reset_button(self.sale_advanced_group, _SALE_ADVANCED_KEYS),
+        )
+        self.sale_advanced_pill: StatePill = StatePill(self.sale_advanced_group)
+        self.sale_advanced_group.addHeaderWidget(self.sale_advanced_pill)
+        self.craft_disk_interval: CountSpinBox = CountSpinBox(
+            0, CRAFT_DISK_INTERVAL_MAX, self.sale_advanced_group,
+        )
+        self.craft_disk_interval.setAccessibleName('自动合成高速迷宫存盘')
+        self.craft_disk_interval.valueChanged.connect(lambda _value: self._refresh_summaries())
+        self.craft_disk_card: SettingCardBase = _row_card(
+            FluentIcon.TILES,
+            '自动合成「高速迷宫存盘」',
+            f'绑定自动出售，0 为不执行，最高 {CRAFT_DISK_INTERVAL_MAX}',
+            self.sale_advanced_group,
+            [
+                BodyLabel('每出售', self.sale_advanced_group),
+                self.craft_disk_interval,
+                BodyLabel('次后执行一次', self.sale_advanced_group),
+            ],
+            _ROW_INDENT,
+        )
+        self.sale_advanced_group.addSettingCard(self.craft_disk_card)
+        self.sale_disabled_card: SettingCardBase = _row_card(
+            FluentIcon.TAG, '自动出售已关闭', '在主设置页「运行」中开启后可配置出售间隔、范围与高级设置', parent, [],
+        )
+        return [
+            self.sell_interval_card,
+            self.sale_scope_card,
+            self.sale_advanced_group,
+            self.sale_disabled_card,
+        ]
 
     def _make_default_scope(self, parent: QWidget) -> QWidget:
         """默认方案：一张步骤表和一行保留说明，步骤与实际出售共用业务常量。"""
@@ -1284,6 +1321,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         custom = self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM
         self.sell_interval_card.setVisible(enabled)
         self.sale_scope_card.setVisible(enabled)
+        self.sale_advanced_group.setVisible(enabled)
         self.sale_disabled_card.setVisible(not enabled)
         self.sale_scope_header.setContent(
             BagelCleanMode.CUSTOM.value.desc if custom else '按默认两步方案出售，保留金色蓝图'
@@ -1323,9 +1361,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         enabled = config.auto_clean_warehouse is True
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
-            self.sale_card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}')
+            craft = (
+                f' · 每 {config.craft_disk_interval} 次出售后合成高速存盘'
+                if config.craft_disk_interval > 0 else ''
+            )
+            self.sale_card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}{craft}')
         else:
             self.sale_card.setContent('只入仓，不出售')
+        self.sale_advanced_group.card.setContent(
+            f'自动合成高速迷宫存盘：每出售 {config.craft_disk_interval} 次后执行一次'
+            if config.craft_disk_interval > 0
+            else '自动合成高速迷宫存盘：关闭'
+        )
+        _set_pill(self.sale_advanced_pill, self._modified(_SALE_ADVANCED_KEYS))
         changed: list[str] = []
         for pill, keys, name in (
             (self.pickup_pill, _PICKUP_KEYS, '带什么'),
@@ -1447,6 +1495,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             (self.success_count, 'max_success_rounds'),
             (self.failure_count, 'max_consecutive_failures'),
             (self.sell_interval, 'sell_interval'),
+            (self.craft_disk_interval, 'craft_disk_interval'),
             (self.auto_clean_switch, 'auto_clean_warehouse'),
             (self.clean_mode, 'clean_mode'),
             (self.low_priority_selector, 'low_priority_mode'),
